@@ -1,0 +1,145 @@
+# The shop tester – session 6 of "AI Agents with n8n".
+# Put this file in your repository my-shops, at: .github/workflows/check.yml
+# After each publication, GitHub tests every shop page and writes the result on the commit.
+# n8n reads this result with the tool "Check the test".
+name: Shop tester
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+      - name: Test the shops
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          # The shop tester: tests every published page (folder/index.html) of the repository.
+          # Runs in GitHub Actions after each push. Writes the result as a "commit status" (context: shop-tester),
+          # that n8n reads with the tool "Check the test".
+          import json, os, re, subprocess, sys, urllib.request
+
+          API = os.environ.get("API", "https://api.github.com")
+          REPO = os.environ.get("GITHUB_REPOSITORY", "")
+          SHA = os.environ.get("GITHUB_SHA", "")
+          TOKEN = os.environ.get("GITHUB_TOKEN", "")
+          CONTEXT = "shop-tester"
+          MAX_FAILS = 3          # after 3 failed tests in a row: BLOCKED, a human must fix it
+
+
+          def api(method, path, body=None):
+              req = urllib.request.Request(API + path, method=method, data=json.dumps(body).encode() if body else None,
+                                           headers={"Authorization": "Bearer " + TOKEN, "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.loads(r.read() or b"{}")
+
+
+          def set_status(state, description):
+              print("STATUS", state, "|", description)
+              if REPO and TOKEN:
+                  api("POST", "/repos/%s/statuses/%s" % (REPO, SHA), {"state": state, "context": CONTEXT, "description": description[:140]})
+
+
+          def photo_ok(url):
+              try:
+                  req = urllib.request.Request(url, method="GET", headers={"User-Agent": "shop-tester", "Range": "bytes=0-0"})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return r.status in (200, 206)
+              except Exception:
+                  return False
+
+
+          def test_page(path):
+              """Returns a list of problems, each with the team member who can fix it."""
+              html = open(path, encoding="utf-8").read()
+              problems = []
+              if "{{" in html and "}}" in html and "<h1" not in html:
+                  return ["the page was not built: an n8n expression is in the file (human: fix the publish node)"]
+              if "No shop yet" in html:
+                  return ["the page is empty (Designer and Copywriter)"]
+              # 1. Every photo must open.
+              photos = [p for p in re.findall(r'<img data-src="([^"]*)"', html) if p]
+              broken = [p for p in photos if not photo_ok(p.replace("&amp;", "&"))]
+              missing = len(re.findall(r'<img data-src=""', html))
+              if broken or missing:
+                  problems.append("%d photo(s) missing or broken (Designer)" % (len(broken) + missing))
+              # 2. A slogan, products, and a price for every product.
+              h1 = re.search(r"<h1>(.*?)</h1>", html, re.S)
+              if not h1 or not h1.group(1).strip():
+                  problems.append("no slogan (Copywriter)")
+              products = re.findall(r'<article class="product', html)
+              prices = [p.strip() for p in re.findall(r'<span class="price">(.*?)</span>', html, re.S)]
+              if not products:
+                  problems.append("no products (Copywriter)")
+              elif len([p for p in prices if re.search(r"\d", p)]) < len(products):
+                  problems.append("a product has no price (Copywriter)")
+              # 3. No placeholder text.
+              if re.search(r"placeholder|lorem ipsum|\[your|TODO", re.sub(r"<[^>]+>", " ", html), re.I):
+                  problems.append("placeholder text (Copywriter)")
+              return problems
+
+
+          def shops_in(sha):
+              """The shops (folders) whose page changed in this commit."""
+              out = subprocess.run(["git", "show", "--name-only", "--format=", sha], capture_output=True, text=True).stdout
+              return sorted({f.split("/")[0] for f in out.split() if f.endswith("/index.html") and f.count("/") == 1})
+
+
+          def previous_failures(shops):
+              """How many publications of these shops in a row (before this one) failed the test. Other commits are skipped."""
+              shas = subprocess.run(["git", "log", "--format=%H", "-n", "30"], capture_output=True, text=True).stdout.split()
+              pages = [s for s in shas if s != SHA and set(shops_in(s)) & set(shops)]
+              count = 0
+              for s in pages:
+                  try:
+                      st = api("GET", "/repos/%s/commits/%s/status" % (REPO, s))
+                      mine = [x for x in st.get("statuses", []) if x.get("context") == CONTEXT]
+                  except Exception:
+                      mine = []
+                  if mine and mine[0]["state"] == "failure":
+                      count += 1
+                  else:
+                      break
+              return count
+
+
+          def main():
+              every = sorted(d for d in os.listdir(".") if os.path.isfile(os.path.join(d, "index.html")) and not d.startswith("."))
+              # A publication: test only the shop that was just published. Another commit: test every shop.
+              shops = [s for s in shops_in(SHA) if s in every] or every
+              if not shops:
+                  set_status("success", "PASSED: no shop to test yet")
+                  return 0
+              set_status("pending", "Testing %d shop(s)..." % len(shops))
+              report = {s: test_page(os.path.join(s, "index.html")) for s in shops}
+              bad = {s: p for s, p in report.items() if p}
+              with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as f:
+                  f.write("## Shop tester\n\n| Shop | Result |\n|---|---|\n")
+                  for s, p in report.items():
+                      f.write("| %s | %s |\n" % (s, "; ".join(p) if p else "OK"))
+              if not bad:
+                  set_status("success", "PASSED: %d shop(s) tested, no problem" % len(shops))
+                  return 0
+              n = previous_failures(list(bad)) + 1
+              word = "BLOCKED" if n >= MAX_FAILS else "FAILED"
+              details = " / ".join("%s: %s" % (s, ", ".join(p)) for s, p in bad.items())
+              for s, p in bad.items():
+                  print("::error file=%s/index.html::%s" % (s, ", ".join(p)))
+              set_status("failure", "%s (%d in a row): %s" % (word, n, details))
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
